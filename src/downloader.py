@@ -95,6 +95,7 @@ class BilibiliDownloader(Downloader):
             ],
             'noplaylist': True,
             'quiet': False,
+            'user_agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         }
 
         logger.info(f"开始下载 Bilibili 音频: {video_url}")

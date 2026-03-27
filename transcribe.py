@@ -23,6 +23,9 @@ import yt_dlp
 from faster_whisper import WhisperModel
 from modelscope import snapshot_download
 
+from src.domain_terms import build_hotwords, build_initial_prompt, normalize_metaphysics_text
+from src.prompt_utils import list_available_prompts, load_prompt
+
 # ==================== 配置 ====================
 OUTPUT_DIR = Path("output")
 DATA_DIR = Path("data")
@@ -84,52 +87,6 @@ def detect_platform(url: str) -> str:
     else:
         return 'Unknown'
 
-# ==================== 提示词管理 ====================
-def list_available_prompts() -> List[str]:
-    """列出所有可用的提示词"""
-    prompts = []
-    for file in PROMPTS_DIR.glob("*.md"):
-        if file.name != "README.md":
-            # 检查文件是否为空
-            if file.stat().st_size > 0:
-                # 检查是否包含必需的占位符
-                try:
-                    with open(file, 'r', encoding='utf-8') as f:
-                        content = f.read()
-                        if content.strip():  # 文件不为空
-                            prompts.append(file.stem)
-                except Exception as e:
-                    logger.warning(f"无法读取提示词文件 {file}: {e}")
-    return sorted(prompts)
-
-def load_prompt(prompt_name: str = "evaluation") -> str:
-    """从 prompts 文件夹加载提示词"""
-    prompt_file = PROMPTS_DIR / f"{prompt_name}.md"
-
-    if not prompt_file.exists():
-        logger.warning(f"提示词文件不存在: {prompt_file}")
-        logger.warning(f"可用的提示词: {', '.join(list_available_prompts())}")
-        logger.warning("使用默认提示词")
-        return """请优化以下文本，去除冗余，重构逻辑结构：
-
-{transcript_text}"""
-
-    with open(prompt_file, 'r', encoding='utf-8') as f:
-        content = f.read().strip()
-
-    # 检查文件是否为空
-    if not content:
-        logger.error(f"提示词文件为空: {prompt_file}")
-        return None
-
-    # 检查是否包含必需的占位符
-    if '{transcript_text}' not in content:
-        logger.warning(f"提示词文件缺少 {{transcript_text}} 占位符: {prompt_file}")
-        logger.warning("将在末尾自动添加占位符")
-        content += "\n\n{transcript_text}"
-
-    return content
-
 # ==================== 配置管理 ====================
 def load_config() -> dict:
     """加载配置文件"""
@@ -151,6 +108,49 @@ def traditional_to_simplified(text: str) -> str:
     except ImportError:
         logger.warning("未安装 opencc-python-reimplemented，跳过繁简转换")
         return text
+
+
+def resolve_whisper_device(transcribe_config: Optional[dict] = None) -> tuple[str, str]:
+    """解析 Whisper 运行设备与计算精度。"""
+    transcribe_config = transcribe_config or {}
+    requested_device = str(transcribe_config.get("device", "cpu")).lower()
+    requested_compute_type = transcribe_config.get("compute_type")
+
+    cuda_available = False
+    if requested_device in {"auto", "cuda"}:
+        try:
+            import torch
+            cuda_available = torch.cuda.is_available()
+        except ImportError:
+            cuda_available = False
+
+    if requested_device == "cuda":
+        if not cuda_available:
+            logger.warning("配置了 CUDA，但当前不可用，自动回退到 CPU")
+        device = "cuda" if cuda_available else "cpu"
+    elif requested_device == "auto":
+        device = "cuda" if cuda_available else "cpu"
+    else:
+        device = "cpu"
+
+    if requested_compute_type:
+        compute_type = requested_compute_type
+    else:
+        compute_type = "float16" if device == "cuda" else "int8"
+
+    return device, compute_type
+
+
+def resolve_transcribe_runtime(
+    config: dict,
+    model_size: Optional[str],
+    cpu_threads: Optional[int]
+) -> tuple[str, int, dict]:
+    """结合配置与命令行参数，确定实际转写参数。"""
+    transcribe_config = config.get("transcribe", {}) if config else {}
+    resolved_model_size = model_size or transcribe_config.get("model_size", "base")
+    resolved_cpu_threads = cpu_threads or transcribe_config.get("cpu_threads", 4)
+    return resolved_model_size, resolved_cpu_threads, transcribe_config
 
 # ==================== 视频下载 ====================
 def download_audio(video_url: str) -> tuple[str, str]:
@@ -244,12 +244,14 @@ def extract_audio_from_local_video(video_path: str, quality: str = "fast") -> tu
 # ==================== 音频转写 ====================
 def transcribe_audio(
     audio_path: str,
-    model_size: str = "tiny",
-    cpu_threads: int = 4
+    model_size: str = "base",
+    cpu_threads: int = 4,
+    transcribe_config: Optional[dict] = None
 ) -> str:
     """转写音频为文本"""
     start_time = time.time()
     model_path = MODEL_DIR / f"whisper-{model_size}"
+    transcribe_config = transcribe_config or {}
 
     # 下载模型（如果不存在）
     if not model_path.exists():
@@ -258,6 +260,11 @@ def transcribe_audio(
             "tiny": "pengzhendong/faster-whisper-tiny",
             "base": "pengzhendong/faster-whisper-base",
             "small": "pengzhendong/faster-whisper-small",
+            "medium": "pengzhendong/faster-whisper-medium",
+            "large-v1": "pengzhendong/faster-whisper-large-v1",
+            "large-v2": "pengzhendong/faster-whisper-large-v2",
+            "large-v3": "pengzhendong/faster-whisper-large-v3",
+            "large-v3-turbo": "pengzhendong/faster-whisper-large-v3-turbo",
         }
         repo_id = model_map.get(model_size)
         if not repo_id:
@@ -269,12 +276,13 @@ def transcribe_audio(
         logger.info(f"模型下载完成 (耗时: {format_time(download_elapsed)})")
 
     # 加载模型
-    logger.info(f"加载 Whisper 模型 ({model_size})...")
+    device, compute_type = resolve_whisper_device(transcribe_config)
+    logger.info(f"加载 Whisper 模型 ({model_size})，设备: {device}，精度: {compute_type} ...")
     load_start = time.time()
     model = WhisperModel(
         model_size_or_path=str(model_path),
-        device="cpu",
-        compute_type="int8",
+        device=device,
+        compute_type=compute_type,
         cpu_threads=cpu_threads
     )
     load_elapsed = time.time() - load_start
@@ -283,7 +291,38 @@ def transcribe_audio(
     # 转写
     logger.info("开始转写音频...")
     transcribe_start = time.time()
-    segments_generator, info = model.transcribe(audio_path, language="zh")
+    extra_hotwords = transcribe_config.get("hotwords", [])
+    hotwords = build_hotwords(extra_hotwords)
+    initial_prompt = None if hotwords else (transcribe_config.get("initial_prompt") or build_initial_prompt(extra_hotwords))
+    condition_on_previous_text = transcribe_config.get(
+        "condition_on_previous_text",
+        False if hotwords else True,
+    )
+    language = str(transcribe_config.get("language", "zh")).strip().lower()
+    language = None if language == "auto" else language
+    transcribe_options = {
+        "language": language,
+        "beam_size": transcribe_config.get("beam_size", 8),
+        "best_of": transcribe_config.get("best_of", 5),
+        "patience": transcribe_config.get("patience", 1.2),
+        "repetition_penalty": transcribe_config.get("repetition_penalty", 1.05),
+        "no_repeat_ngram_size": transcribe_config.get("no_repeat_ngram_size", 3),
+        "temperature": transcribe_config.get("temperature", [0.0, 0.2, 0.4]),
+        "compression_ratio_threshold": transcribe_config.get("compression_ratio_threshold", 2.2),
+        "log_prob_threshold": transcribe_config.get("log_prob_threshold", -1.0),
+        "no_speech_threshold": transcribe_config.get("no_speech_threshold", 0.45),
+        "condition_on_previous_text": condition_on_previous_text,
+        "vad_filter": transcribe_config.get("vad_filter", True),
+        "vad_parameters": transcribe_config.get(
+            "vad_parameters",
+            {"min_silence_duration_ms": 500, "speech_pad_ms": 200}
+        ),
+        "hallucination_silence_threshold": transcribe_config.get("hallucination_silence_threshold", 2),
+        "chunk_length": transcribe_config.get("chunk_length", 30),
+        "initial_prompt": initial_prompt,
+        "hotwords": hotwords,
+    }
+    segments_generator, info = model.transcribe(audio_path, **transcribe_options)
 
     full_text = ""
     segment_count = 0
@@ -299,11 +338,13 @@ def transcribe_audio(
     logger.info("繁简转换...")
     convert_start = time.time()
     full_text = traditional_to_simplified(full_text)
+    if transcribe_config.get("normalize_terms", True):
+        full_text = normalize_metaphysics_text(full_text)
     convert_elapsed = time.time() - convert_start
     logger.info(f"繁简转换完成 (耗时: {format_time(convert_elapsed)})")
 
     total_elapsed = time.time() - start_time
-    logger.info(f"转写总耗时: {format_time(total_elapsed)}, 共 {len(full_text)} 字符")
+    logger.info(f"转写总耗时: {format_time(total_elapsed)}, 语言: {getattr(info, 'language', 'unknown')}, 共 {len(full_text)} 字符")
     return full_text
 
 # ==================== 大模型文本优化 ====================
@@ -347,6 +388,9 @@ def _optimize_with_openai(text: str, config: dict, prompt_name: str) -> str:
 
     # 加载提示词模板
     prompt_template = load_prompt(prompt_name)
+    if not prompt_template:
+        logger.error(f"提示词不存在或为空: {prompt_name}")
+        return None
     prompt = prompt_template.format(transcript_text=text)
 
     try:
@@ -403,6 +447,9 @@ def _optimize_with_anthropic(text: str, config: dict, prompt_name: str) -> str:
     client = Anthropic(api_key=config.get('api_key'))
 
     prompt_template = load_prompt(prompt_name)
+    if not prompt_template:
+        logger.error(f"提示词不存在或为空: {prompt_name}")
+        return None
     prompt = prompt_template.format(transcript_text=text)
 
     response = client.messages.create(
@@ -422,8 +469,8 @@ def _optimize_with_anthropic(text: str, config: dict, prompt_name: str) -> str:
 # ==================== 主函数 ====================
 def process_video(
     video_url: str,
-    model_size: str = "tiny",
-    cpu_threads: int = 4,
+    model_size: Optional[str] = None,
+    cpu_threads: Optional[int] = None,
     enable_llm_optimization: bool = True,
     prompt_names: List[str] = None
 ) -> dict:
@@ -440,6 +487,11 @@ def process_video(
 
     # 加载配置
     config = load_config()
+    resolved_model_size, resolved_cpu_threads, transcribe_config = resolve_transcribe_runtime(
+        config,
+        model_size,
+        cpu_threads,
+    )
 
     # 如果没有指定提示词，使用空列表（由调用方决定默认行为）
     if prompt_names is None:
@@ -462,9 +514,14 @@ def process_video(
             return {"success": False, "error": str(e), "video_url": video_url, "platform": platform}
 
     # 2. 转写音频
-    print("\n🎤 步骤 2: 转写音频...")
+    print(f"\n🎤 步骤 2: 转写音频... (模型: {resolved_model_size}, 线程: {resolved_cpu_threads})")
     try:
-        transcript_text = transcribe_audio(audio_path, model_size, cpu_threads)
+        transcript_text = transcribe_audio(
+            audio_path,
+            model_size=resolved_model_size,
+            cpu_threads=resolved_cpu_threads,
+            transcribe_config=transcribe_config,
+        )
     except Exception as e:
         logger.error(f"转写失败: {e}")
         return {"success": False, "error": str(e), "video_url": video_url, "title": title}
@@ -485,6 +542,7 @@ def process_video(
             if prompt_template:
                 formatted_text = optimize_text_with_llm(transcript_text, config, "format")
                 if formatted_text:
+                    formatted_text = normalize_metaphysics_text(formatted_text)
                     optimized_texts["format"] = formatted_text
                     print(f"     ✓ 格式化完成，后续提示词将使用格式化后的文本")
                 else:
@@ -509,7 +567,7 @@ def process_video(
             # 使用格式化后的文本
             optimized_text = optimize_text_with_llm(formatted_text, config, prompt_name)
             if optimized_text:
-                optimized_texts[prompt_name] = optimized_text
+                optimized_texts[prompt_name] = normalize_metaphysics_text(optimized_text)
 
     # 4. 保存结果
     print("\n💾 步骤 4: 保存结果...")
@@ -576,8 +634,8 @@ def process_video(
 # ==================== 批量处理 ====================
 def process_batch(
     video_urls: List[str],
-    model_size: str = "tiny",
-    cpu_threads: int = 4,
+    model_size: Optional[str] = None,
+    cpu_threads: Optional[int] = None,
     enable_llm_optimization: bool = True,
     prompt_names: List[str] = None
 ) -> List[dict]:
@@ -676,8 +734,14 @@ def main():
                         help='搜索排序方式：totalrank=综合排序, pubdate=最新发布, click=最多播放, dm=最多弹幕')
     parser.add_argument('--prompts', type=str, help='提示词名称，多个用逗号分隔（如: evaluation,summary）')
     parser.add_argument('--no-llm', action='store_true', help='禁用大模型优化')
-    parser.add_argument('--model-size', type=str, default='tiny', choices=['tiny', 'base', 'small'], help='Whisper 模型大小')
-    parser.add_argument('--cpu-threads', type=int, default=4, help='CPU 线程数')
+    parser.add_argument(
+        '--model-size',
+        type=str,
+        default=None,
+        choices=['tiny', 'base', 'small', 'medium', 'large-v1', 'large-v2', 'large-v3', 'large-v3-turbo'],
+        help='Whisper 模型大小，未传时读取 config.json'
+    )
+    parser.add_argument('--cpu-threads', type=int, default=None, help='CPU 线程数，未传时读取 config.json')
     parser.add_argument('--list-prompts', action='store_true', help='列出所有可用的提示词')
 
     args = parser.parse_args()

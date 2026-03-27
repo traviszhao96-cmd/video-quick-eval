@@ -9,8 +9,14 @@ from pathlib import Path
 from faster_whisper import WhisperModel
 from modelscope import snapshot_download
 
-from models import TranscriptSegment, TranscriptResult
-from utils import get_logger, get_model_dir, is_cuda_available, is_torch_installed
+try:
+    from .domain_terms import build_hotwords, build_initial_prompt, normalize_metaphysics_text
+    from .models import TranscriptSegment, TranscriptResult
+    from .utils import get_logger, get_model_dir, is_cuda_available, is_torch_installed
+except ImportError:
+    from domain_terms import build_hotwords, build_initial_prompt, normalize_metaphysics_text
+    from models import TranscriptSegment, TranscriptResult
+    from utils import get_logger, get_model_dir, is_cuda_available, is_torch_installed
 
 logger = get_logger(__name__)
 
@@ -50,6 +56,7 @@ class WhisperTranscriber(Transcriber):
             device: str = 'cpu',
             compute_type: str = None,
             cpu_threads: int = 1,
+            transcribe_options: dict = None,
     ):
         """
         初始化 Whisper 转写器
@@ -68,6 +75,7 @@ class WhisperTranscriber(Transcriber):
                 logger.warning('没有 CUDA，使用 CPU 进行计算')
 
         self.compute_type = compute_type or ("float16" if self.device == "cuda" else "int8")
+        self.transcribe_options = transcribe_options or {}
 
         # 模型路径
         model_dir = get_model_dir("whisper")
@@ -122,13 +130,45 @@ class WhisperTranscriber(Transcriber):
         """
         try:
             logger.info(f"开始转写音频: {file_path}")
-            segments_raw, info = self.model.transcribe(file_path)
+            language = str(self.transcribe_options.get("language", "zh")).strip().lower()
+            language = None if language == "auto" else language
+            hotwords = build_hotwords(self.transcribe_options.get("hotwords", []))
+            initial_prompt = None if hotwords else (
+                self.transcribe_options.get("initial_prompt")
+                or build_initial_prompt(self.transcribe_options.get("hotwords", []))
+            )
+            condition_on_previous_text = self.transcribe_options.get(
+                "condition_on_previous_text",
+                False if hotwords else True,
+            )
+            options = {
+                "language": language,
+                "beam_size": self.transcribe_options.get("beam_size", 8),
+                "best_of": self.transcribe_options.get("best_of", 5),
+                "patience": self.transcribe_options.get("patience", 1.2),
+                "repetition_penalty": self.transcribe_options.get("repetition_penalty", 1.05),
+                "no_repeat_ngram_size": self.transcribe_options.get("no_repeat_ngram_size", 3),
+                "temperature": self.transcribe_options.get("temperature", [0.0, 0.2, 0.4]),
+                "compression_ratio_threshold": self.transcribe_options.get("compression_ratio_threshold", 2.2),
+                "no_speech_threshold": self.transcribe_options.get("no_speech_threshold", 0.45),
+                "condition_on_previous_text": condition_on_previous_text,
+                "vad_filter": self.transcribe_options.get("vad_filter", True),
+                "vad_parameters": self.transcribe_options.get(
+                    "vad_parameters",
+                    {"min_silence_duration_ms": 500, "speech_pad_ms": 200}
+                ),
+                "hallucination_silence_threshold": self.transcribe_options.get("hallucination_silence_threshold", 2),
+                "chunk_length": self.transcribe_options.get("chunk_length", 30),
+                "initial_prompt": initial_prompt,
+                "hotwords": hotwords,
+            }
+            segments_raw, info = self.model.transcribe(file_path, **options)
 
             segments = []
             full_text = ""
 
             for seg in segments_raw:
-                text = seg.text.strip()
+                text = normalize_metaphysics_text(seg.text.strip())
                 full_text += text + " "
                 segments.append(TranscriptSegment(
                     start=seg.start,
@@ -154,7 +194,8 @@ class WhisperTranscriber(Transcriber):
 def get_transcriber(
         transcriber_type: str = "whisper",
         model_size: str = "base",
-        device: str = "cpu"
+        device: str = "cpu",
+        transcribe_options: dict = None,
 ) -> Transcriber:
     """
     获取转写器实例
@@ -165,6 +206,6 @@ def get_transcriber(
     :return: 转写器实例
     """
     if transcriber_type.lower() == "whisper":
-        return WhisperTranscriber(model_size=model_size, device=device)
+        return WhisperTranscriber(model_size=model_size, device=device, transcribe_options=transcribe_options)
     else:
         raise ValueError(f"不支持的转写器类型: {transcriber_type}")

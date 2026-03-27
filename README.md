@@ -57,15 +57,24 @@ cp config.example.json config.json
   "llm": {
     "provider": "openai",
     "api_key": "your-api-key-here",
-    "base_url": "https://api.openai.com/v1",
-    "model": "gpt-4o-mini",
-    "temperature": 0.3,
+    "base_url": "https://api.deepseek.com/v1",
+    "model": "deepseek-chat",
+    "temperature": 0.2,
     "max_tokens": 12000
   },
   "transcribe": {
-    "model_size": "tiny",
+    "model_size": "base",
     "cpu_threads": 4,
-    "auto_optimize": true
+    "auto_optimize": true,
+    "language": "zh",
+    "beam_size": 8,
+    "vad_filter": true,
+    "normalize_terms": true,
+    "hotwords": ["紫微斗数", "钦天门", "生年四化", "来因宫", "体用", "大限", "流年"]
+  },
+  "summary": {
+    "prompt_name": "summary",
+    "use_format_first": true
   }
 }
 ```
@@ -78,6 +87,9 @@ cp config.example.json config.json
 - `evaluation.md`: 内容评估与分析
 - `summary.md`: 内容总结
 - `format.md`: 格式化整理
+
+如果你的内容主要是紫微斗数、飞星四化、论命方法课程，可以额外维护：
+- `prompts/metaphysics_terms.json`: 术语热词与常见错词修正规则
 
 ## 使用方法
 
@@ -175,7 +187,8 @@ video-transcribe-ai/
 ├── prompts/               # 提示词模板
 │   ├── evaluation.md      # 评估提示词
 │   ├── summary.md         # 总结提示词
-│   └── format.md          # 格式化提示词
+│   ├── format.md          # 格式化提示词
+│   └── metaphysics_terms.json # 命理术语词表
 ├── docs/                  # 文档目录
 │   └── bilibili_search_guide.md  # B站搜索功能详细说明
 ├── output/                # 输出目录（自动创建）
@@ -201,12 +214,13 @@ video-transcribe-ai/
 
 ### 单个视频/批量处理模式
 1. **下载音频**：从指定平台下载视频音频（MP3 格式，64kbps）
-2. **音频转写**：使用 Faster-Whisper 模型将音频转为文字
-3. **繁简转换**：自动将繁体中文转为简体中文（需要 opencc）
+2. **音频转写**：使用 Faster-Whisper 模型将音频转为文字，并应用中文课程优化参数
+3. **繁简转换 + 术语修正**：自动将繁体中文转为简体中文，并按命理词表修正常见错词
 4. **链式处理**：
    - 如果提示词中包含 `format`，先进行格式化
    - 其他提示词使用格式化后的文本进行处理
 5. **LLM 优化**：使用配置的大语言模型和提示词对文本进行优化
+   - `summary` 默认可先走 `format` 进行术语净化，再输出总结
 6. **保存结果**：保存原始转写稿和优化后的文本
 7. **清理临时文件**：删除下载的音频文件
 
